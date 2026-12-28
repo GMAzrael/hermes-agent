@@ -21,7 +21,10 @@ _DESC_BOARD = (
     "HERMES_KANBAN_BOARD env → the 'current' symlink under the kanban "
     "home → 'default'. Pass an explicit slug only when the caller (e.g. "
     "a Telegram routing layer) needs to override the env-pinned active "
-    "board for this one call."
+    "board for this one call; the slug must name an existing board. "
+    "A dispatcher-spawned worker or delegated child is fenced to its own "
+    "board: a board= that differs from the pinned board is refused with "
+    "an error — omit it (or pass the pinned slug) to target that board."
 )
 
 

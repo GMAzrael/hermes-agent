@@ -65,7 +65,17 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
                 meta.update(raw)
     except (OSError, json.JSONDecodeError):
         pass
-    meta["db_path"] = str(_kb.kanban_db_path(slug))
+    try:
+        meta["db_path"] = str(_kb.kanban_db_path(slug))
+    except ValueError:
+        # Fresh board: board.json is not on disk yet (the fail-loud board
+        # resolver, t_570cc5b6, refuses slugs that name no board). Derive the
+        # would-be DB path without materializing boards/<slug>/.
+        meta["db_path"] = (
+            str(_kb.kanban_home() / "kanban.db")
+            if slug == _kb.DEFAULT_BOARD
+            else str(_kb.board_dir(slug) / "kanban.db")
+        )
     return meta
 
 

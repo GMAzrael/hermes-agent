@@ -96,6 +96,7 @@ class TestPathResolution:
         assert kb.kanban_db_path(board="default") == fresh_home / "kanban.db"
 
     def test_named_board_under_boards_dir(self, fresh_home):
+        kb.create_board("atm10-server")
         p = kb.kanban_db_path(board="atm10-server")
         assert p == fresh_home / "kanban" / "boards" / "atm10-server" / "kanban.db"
 
@@ -106,20 +107,29 @@ class TestPathResolution:
         physically cannot see other boards): its dispatched workers (``HERMES_KANBAN_TASK``)
         and delegated children / descendants (``HERMES_DELEGATED_CHILD_CONTEXT``). An
         explicit board that outranked the pin would also escape
-        ``kanban_path_is_fenced``, which checks the pinned path / fenced root. Outside
-        those fences an explicit board is the caller's own intent and wins (see
-        ``test_explicit_board_trumps_env_var_db_override`` below)."""
+        ``kanban_path_is_fenced``, which checks the pinned path / fenced root.
+        Since t_570cc5b6 the fence FAILS LOUD: a fenced caller targeting its own
+        pinned slug still resolves to the pin; a conflicting slug raises instead of
+        being silently substituted. Outside those fences an explicit board is the
+        caller's own intent and wins (see ``test_explicit_board_trumps_env_var_db_override``
+        below)."""
         forced = tmp_path / "custom.db"
         monkeypatch.setenv("HERMES_KANBAN_DB", str(forced))
         assert kb.kanban_db_path() == forced
         assert kb.kanban_db_path(board=None) == forced
-        # Dispatched worker identity: the pin still fences explicit board intent.
+        # Dispatched worker identity: its own slug maps to the pin; a
+        # conflicting slug is refused loudly (no silent substitution).
+        monkeypatch.setenv("HERMES_KANBAN_BOARD", "own-board")
         monkeypatch.setenv("HERMES_KANBAN_TASK", "t_fence_probe")
-        assert kb.kanban_db_path(board="ignored") == forced
+        assert kb.kanban_db_path(board="own-board") == forced
+        with pytest.raises(ValueError, match="conflicts"):
+            kb.kanban_db_path(board="ignored")
         # Delegated children / spawned descendants are fenced the same way.
         from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER
         monkeypatch.setenv(DELEGATED_CHILD_ENV_MARKER, "1")
-        assert kb.kanban_db_path(board="ignored") == forced
+        assert kb.kanban_db_path(board="own-board") == forced
+        with pytest.raises(ValueError, match="conflicts"):
+            kb.kanban_db_path(board="ignored")
 
     def test_explicit_board_trumps_env_var_db_override(self, fresh_home, tmp_path, monkeypatch):
         """Documented priority (module docstring, predates this test): explicit
@@ -130,6 +140,7 @@ class TestPathResolution:
         work from a user-facing session instead of silently landing on the pinned board
         (t_3f1c63a5). Fenced callers (dispatched workers, delegated children) keep the
         pinned path — see ``test_env_var_db_override_still_wins`` above."""
+        kb.create_board("atm10-server")
         forced = tmp_path / "custom.db"
         monkeypatch.setenv("HERMES_KANBAN_DB", str(forced))
         p = kb.kanban_db_path(board="atm10-server")

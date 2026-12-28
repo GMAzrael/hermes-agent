@@ -27,9 +27,20 @@ def _clean_env_board(monkeypatch):
     monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
 
 
+def _make_real_board(monkeypatch, tmp_path, slug: str) -> None:
+    """Isolate the kanban home and create ``slug`` so the fail-loud
+    board-existence resolver (t_570cc5b6) accepts it in path tests."""
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "kbhome"))
+    from hermes_cli import kanban_db as _kb
+    _kb._INITIALIZED_PATHS.clear()
+    _kb.init_db()
+    _kb.create_board(slug)
+
+
 def test_explicit_board_trumps_kanban_board_env(monkeypatch, tmp_path):
     """When HERMES_KANBAN_BOARD pins to board A, explicit board=slug
     must resolve to slug's board dir."""
+    _make_real_board(monkeypatch, tmp_path, "sycode-trading")
     monkeypatch.setenv("HERMES_KANBAN_BOARD", "jarvis-os")
     path = kb.kanban_db_path(board="sycode-trading")
     assert "sycode-trading" in str(path), (
@@ -41,6 +52,7 @@ def test_workspaces_root_also_honors_explicit_board_over_env(monkeypatch, tmp_pa
     """The same ambient-env-vs-explicit-board priority bug applied to every
     _board_path() caller, not just kanban_db_path — workspaces_root must
     honor board= over HERMES_KANBAN_WORKSPACES_ROOT too."""
+    _make_real_board(monkeypatch, tmp_path, "sycode-trading")
     monkeypatch.setenv("HERMES_KANBAN_WORKSPACES_ROOT", str(tmp_path / "pinned-workspaces"))
     path = kb.workspaces_root(board="sycode-trading")
     assert "sycode-trading" in str(path), (
@@ -126,37 +138,46 @@ def test_cli_board_flag_trumps_worker_env_pin_end_to_end(monkeypatch, tmp_path):
 
 def test_dispatched_worker_board_arg_stays_pinned(monkeypatch, tmp_path):
     """A dispatched worker (HERMES_KANBAN_TASK, the dispatcher's own injection)
-    cannot resolve its way to another board: each env pin wins over board= for
-    its own resolver."""
+    cannot resolve its way to another board: its own slug still maps to the
+    pin, and a conflicting slug is refused loudly (t_570cc5b6 — the silent
+    substitution misrouted writes onto the wrong board)."""
     pinned = tmp_path / "worker-pinned.db"
     pinned_workspaces = tmp_path / "worker-pinned-workspaces"
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "worker-own-board")
     monkeypatch.setenv("HERMES_KANBAN_DB", str(pinned))
     monkeypatch.setenv("HERMES_KANBAN_WORKSPACES_ROOT", str(pinned_workspaces))
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_3f1c63a5")
-    assert kb.kanban_db_path(board="other-board") == pinned
-    assert kb.workspaces_root(board="other-board") == pinned_workspaces
+    assert kb.kanban_db_path(board="worker-own-board") == pinned
+    assert kb.workspaces_root(board="worker-own-board") == pinned_workspaces
+    with pytest.raises(ValueError, match="conflicts"):
+        kb.kanban_db_path(board="other-board")
 
 
 def test_delegated_child_board_arg_stays_pinned(monkeypatch, tmp_path):
     """A delegated child / spawned descendant (HERMES_DELEGATED_CHILD_CONTEXT
     marker) passing an explicit board= resolves through the pin, so
-    kanban_path_is_fenced still catches the resolved path."""
+    kanban_path_is_fenced still catches the resolved path; a conflicting
+    board= is refused (t_570cc5b6)."""
     from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER, kanban_path_is_fenced
 
     pinned = tmp_path / "worker-pinned.db"
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "worker-own-board")
     monkeypatch.setenv("HERMES_KANBAN_DB", str(pinned))
     monkeypatch.setenv(DELEGATED_CHILD_ENV_MARKER, str(tmp_path))  # fenced root
-    path = kb.kanban_db_path(board="other-board")
+    path = kb.kanban_db_path(board="worker-own-board")
     assert path == pinned
     assert kanban_path_is_fenced(path), (
         "the explicit board escaped the dispatcher's pin-based fence"
     )
+    with pytest.raises(ValueError, match="conflicts"):
+        kb.kanban_db_path(board="other-board")
 
 
 def test_pin_first_board_resolution_maps_every_slug_to_the_pin(monkeypatch, tmp_path):
     """Machine flows (gateway notifier/watcher/dispatcher ticks) enumerate board
     slugs; inside pin_first_board_resolution() every slug must map to the
     pinned DB, and with no pin set the context must change nothing."""
+    _make_real_board(monkeypatch, tmp_path, "sycode-trading")
     pinned = tmp_path / "pinned.db"
     monkeypatch.setenv("HERMES_KANBAN_DB", str(pinned))
     with kb.pin_first_board_resolution():
@@ -171,6 +192,7 @@ def test_pin_first_board_resolution_without_pin_keeps_explicit_board(monkeypatch
     """pin_first_board_resolution() is a no-op when no pin is set: multi-board
     notifier/dispatcher ticks on an unpinned box must keep resolving each slug
     to its own physical DB."""
+    _make_real_board(monkeypatch, tmp_path, "sycode-trading")
     monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
     with kb.pin_first_board_resolution():
         assert "sycode-trading" in str(kb.kanban_db_path(board="sycode-trading"))

@@ -538,6 +538,30 @@ def _explicit_board_intent_pinned() -> bool:
     return explicit_board_intent_is_pinned()
 
 
+def _pinned_board_slug(pin: str) -> Optional[str]:
+    """Best-effort slug of a ``HERMES_KANBAN_DB``-style pin: the
+    ``HERMES_KANBAN_BOARD`` env, else the active board, else the
+    ``boards/<slug>/`` segment of the pin path itself; ``None`` when the pin
+    names no derivable board."""
+    env_slug = _normalize_board_slug(os.environ.get("HERMES_KANBAN_BOARD", ""))
+    if env_slug:
+        return env_slug
+    current = get_current_board()
+    if current != DEFAULT_BOARD:
+        return current
+    parts = Path(pin).expanduser().parts
+    try:
+        idx = parts.index("boards")
+    except ValueError:
+        return None
+    if idx + 1 >= len(parts):
+        return None
+    try:
+        return _normalize_board_slug(parts[idx + 1])
+    except ValueError:
+        return None
+
+
 def _board_path(
     env_var: Optional[str], board: Optional[str], default_parts: tuple[str, ...], leaf: str,
 ) -> Path:
@@ -547,15 +571,46 @@ def _board_path(
     user-facing cross-board intent (CLI ``--board``, a model tool's ``board=``)
     is honored, but machine flows that enumerate boards (gateway notifier /
     watcher / dispatcher ticks) and dispatched or delegated workers keep
-    resolving through the pin. Without explicit intent the ``env_var`` override
-    pins the file, else legacy ``<root>/<default_parts>`` for the ``default``
-    board, else ``board_dir(slug)/leaf``."""
+    resolving through the pin. A fenced caller passing a ``board=`` that
+    differs from its pinned board is refused (fail loud — the silent
+    substitution misrouted writes onto the wrong board, t_570cc5b6); an
+    explicit slug that names no existing board is likewise refused instead of
+    materializing ``boards/<slug>/``. Without explicit intent the ``env_var``
+    override pins the file, else legacy ``<root>/<default_parts>`` for the
+    ``default`` board, else ``board_dir(slug)/leaf``."""
     pin = os.environ.get(env_var, "").strip() if env_var else ""
     slug = _explicit_board_slug(board)
     if pin and (slug is None or _explicit_board_intent_pinned()):
+        if slug is not None and not _PIN_FIRST_BOARD_RESOLUTION.get():
+            from agent.delegation_context import explicit_board_intent_is_pinned
+            if explicit_board_intent_is_pinned():
+                # Fence (5ec6baa): dispatched workers / delegated children are
+                # scoped to their pinned board. Refuse a conflicting board=
+                # loudly instead of silently resolving to the pin. Machine
+                # flows inside pin_first_board_resolution() enumerate slugs
+                # and keep mapping to the pin (their slugs are not intent).
+                pinned_slug = _pinned_board_slug(pin)
+                if slug != pinned_slug:
+                    tail = (
+                        f" Omit board= or target {pinned_slug!r}."
+                        if pinned_slug
+                        else " Omit board= to target the pinned board."
+                    )
+                    scoped = f" ({pinned_slug!r})" if pinned_slug else ""
+                    raise ValueError(
+                        f"board {slug!r} conflicts with the board this run is "
+                        f"fenced to{scoped}: dispatched workers and delegated "
+                        f"children are scoped to their pinned board "
+                        f"({env_var}).{tail}"
+                    )
         return Path(pin).expanduser()
     if slug is None:
         slug = get_current_board()
+    if slug != DEFAULT_BOARD and not board_exists(slug):
+        raise ValueError(
+            f"kanban board {slug!r} does not exist; create it first "
+            f"(`hermes kanban boards create {slug}`)"
+        )
     if slug == DEFAULT_BOARD:
         return kanban_home().joinpath(*default_parts)
     return board_dir(slug) / leaf
