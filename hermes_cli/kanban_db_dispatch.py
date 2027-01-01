@@ -65,6 +65,9 @@ class DispatchResult:
     reaped_terminal_workers: list[str] = field(default_factory=list)
     """Task ids whose worker outlived its closed run and was terminated by
     :func:`reap_terminal_workers`."""
+    phantom_claims: list[str] = field(default_factory=list)
+    """Running task ids whose claim had no live worker behind it and was released
+    early by :func:`detect_phantom_claims`, instead of waiting for ``claim_expires``."""
     spawned: list[tuple[str, str, str]] = field(default_factory=list)
     """``(task_id, assignee, workspace_path)`` triples."""
     skipped_unassigned: list[str] = field(default_factory=list)
@@ -806,6 +809,246 @@ def detect_stale_running(
             reclaimed.append(tid)
 
     return reclaimed
+
+
+# One heartbeat window, for claim-liveness purposes. A live worker's activity
+# bridge stamps ``last_heartbeat_at`` at most once per 60 s
+# (``agent/activity_tracking.py`` -> ``heartbeat_current_worker_from_env``) and
+# adopts ``tasks.worker_pid`` during boot, so five bridge windows (five default
+# dispatch ticks) is longer than any genuinely-starting worker stays both
+# PID-less and heartbeat-less. ``HERMES_KANBAN_PHANTOM_CLAIM_WINDOW_SECONDS``
+# overrides it; ``0`` disables the detector.
+DEFAULT_PHANTOM_CLAIM_WINDOW_SECONDS = 5 * 60
+
+# Substring identifying a dispatcher-spawned worker in the live process table
+# (``_default_spawn`` launches ``-m hermes_cli.kanban_worker_client``).
+_WORKER_CLIENT_PROCESS_TAG = "kanban_worker_client"
+
+
+def _resolve_phantom_claim_window_seconds() -> int:
+    """``HERMES_KANBAN_PHANTOM_CLAIM_WINDOW_SECONDS`` (0 = disabled) else default."""
+    return _kb._env_int(
+        "HERMES_KANBAN_PHANTOM_CLAIM_WINDOW_SECONDS", DEFAULT_PHANTOM_CLAIM_WINDOW_SECONDS,
+    )
+
+
+def _claim_worker_pids(
+    conn: sqlite3.Connection, task_id: str, run_id: Optional[int],
+) -> list[tuple[int, Optional[str]]]:
+    """``(pid, spawn fingerprint)`` for every worker pid the CURRENT run recorded.
+
+    The run's ``spawned`` and ``worker_bound`` event payloads: a claim whose spawn
+    was recorded but whose worker never adopted ``tasks.worker_pid`` (the phantom
+    shape) still names the process it launched, so a live one is proof the claim
+    has a worker. The task row's own ``worker_pid`` is excluded — this sweep only
+    runs for rows where it is NULL.
+    """
+    pids: list[tuple[int, Optional[str]]] = []
+    for kind in ("spawned", "worker_bound"):
+        row = _kb._latest_event(conn, task_id, kind, run_id)
+        payload = _kb._json_dict(_kb._row_get(row, "payload"))
+        try:
+            pid = int(payload.get("pid") or 0)
+        except (TypeError, ValueError):
+            continue
+        if pid > 0:
+            pids.append((pid, payload.get("started_at")))
+    return pids
+
+
+def _live_claim_worker_pids(task_id: str, run_id: Optional[int]) -> Optional[set[int]]:
+    """Live pids of worker processes tagged for this task/run; ``None`` if unknowable.
+
+    Bookkeeping only sees what the dispatcher recorded. A worker whose ``spawned``
+    event never landed (the tick died between ``Popen`` and the write, or the write
+    itself failed) is invisible there, so the claim is also checked against the live
+    process table: ``_default_spawn`` stamps ``HERMES_KANBAN_TASK`` /
+    ``HERMES_KANBAN_RUN_ID`` into the child's environment before exec, so a booting
+    worker is attributable from the moment it exists.
+
+    ``None`` means the probe could not attribute the processes it found (a worker it
+    cannot read, a process table it cannot walk) — missing evidence is refusal, not
+    permission, and the caller preserves the claim.
+    """
+    import psutil
+
+    found: set[int] = set()
+    run_tag = str(int(run_id)) if run_id is not None else None
+    try:
+        for proc in psutil.process_iter(["pid", "cmdline"]):
+            pid = (proc.info or {}).get("pid")
+            cmdline = proc.info.get("cmdline") or []
+            if not pid or not any(_WORKER_CLIENT_PROCESS_TAG in str(arg) for arg in cmdline):
+                continue
+            if not _kb._pid_alive(pid):
+                continue  # an exited worker is not a live match (zombies count dead)
+            env = proc.environ()
+            if (env.get("HERMES_KANBAN_TASK") or "").strip() != task_id:
+                continue
+            env_run = (env.get("HERMES_KANBAN_RUN_ID") or "").strip()
+            if run_tag and env_run and env_run != run_tag:
+                continue  # a worker of another attempt, not this claim
+            found.add(int(pid))
+    except (psutil.Error, OSError, AttributeError, TypeError):
+        return None
+    return found
+
+
+def detect_phantom_claims(
+    conn: sqlite3.Connection,
+    *,
+    heartbeat_window_seconds: Optional[int] = None,
+    failure_limit: Optional[int] = None,
+    process_probe: Optional[Callable[[str, Optional[int]], Optional[set[int]]]] = None,
+) -> list[str]:
+    """Release host-local ``running`` claims with no worker behind them; returns ids.
+
+    The gap this closes: a claim whose worker never survived to adopt a pid is
+    invisible to every early reclaim path — ``_reclaim_dead_workers`` filters on
+    ``worker_pid IS NOT NULL``, ``reconcile_orphaned_running`` needs NULL
+    claim bookkeeping, ``detect_stale_running`` is off by default, so the card sat
+    ``running`` and held a host ``max_in_progress`` slot until ``claim_expires``
+    (~1-1.5 h), starving every other board while the stuck-warning blamed profile
+    health.
+
+    Eligible (ALL of): ``running`` with a host-local ``claim_lock`` and
+    ``claim_expires``; ``worker_pid`` NULL; ``last_heartbeat_at`` NULL (a
+    heartbeat-bearing claim belongs to ``release_stale_claims`` /
+    ``detect_stale_running``); the claim is older than ``heartbeat_window_seconds``
+    (one heartbeat window — inside it a booting worker is expected); no recorded
+    worker pid of the current run is alive; no live worker process in the process
+    table matches the claim; and no owner-admission fence holds it. Anything else —
+    a live matching worker, any heartbeat, a young claim, a foreign-host claim, an
+    unreadable clock, a failed process lookup — is preserved untouched.
+
+    The claim goes back to its source phase, the run closes
+    ``outcome='spawn_failed'`` (diagnostics read it as a spawn failure and point at
+    the assignee's profile, which is what a worker that never started means), and a
+    ``phantom_claim`` event carries the evidence. The attempt IS counted via
+    ``_record_task_failure`` — unlike a stale heartbeat, a spawn that produced
+    nothing is a worker failure, and without it a broken spawn would respawn every
+    tick forever. Ids the circuit breaker blocked land on the side-channel
+    ``_last_auto_blocked`` (same shape as ``detect_crashed_workers``), which
+    :func:`_run_reclaim_phase` folds into ``DispatchResult.auto_blocked``.
+    """
+    window = (
+        _resolve_phantom_claim_window_seconds()
+        if heartbeat_window_seconds is None else int(heartbeat_window_seconds)
+    )
+    if window <= 0:
+        return []
+
+    now = int(time.time())
+    host_prefix = _kb._host_prefix()
+    probe = process_probe or _live_claim_worker_pids
+    released: list[str] = []
+    detect_phantom_claims._last_auto_blocked = []  # type: ignore[attr-defined]
+
+    rows = conn.execute(
+        "SELECT t.id, t.claim_lock, t.claim_expires, t.current_run_id, t.last_heartbeat_at, "
+        "       COALESCE(r.started_at, t.started_at) AS active_started_at "
+        "FROM tasks t "
+        "LEFT JOIN task_runs r ON r.id = t.current_run_id "
+        "WHERE t.status = 'running' AND t.worker_pid IS NULL "
+        "  AND t.claim_lock IS NOT NULL AND t.claim_expires IS NOT NULL "
+        "  AND t.last_heartbeat_at IS NULL"
+    ).fetchall()
+
+    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked
+    for row in rows:
+        tid = row["id"]
+        lock = row["claim_lock"] or ""
+        if not lock.startswith(host_prefix):
+            continue  # another host's claim: its processes cannot be judged here
+        run_id = _kb._row_get(row, "current_run_id")
+        started = _kb._to_epoch(row["active_started_at"])
+        if started is None:
+            continue  # unreadable clock: never release beside a possibly-live worker
+        age = now - started
+        if age < window:
+            continue  # inside one heartbeat window: a worker may still be booting
+        if owner_reclaim_blocked(conn, tid):
+            continue  # the owner's admission fence outranks a tick-local probe
+
+        recorded = _claim_worker_pids(conn, tid, run_id)
+        live_recorded = [pid for pid, fp in recorded if _worker_alive(pid, fp)]
+        if live_recorded:
+            _kb._log.debug(
+                "kanban phantom sweep: task %s has no tasks.worker_pid but recorded "
+                "worker pid(s) %s are live — keeping the claim", tid, live_recorded,
+            )
+            continue
+
+        matches = probe(tid, run_id)
+        if matches is None:
+            _kb._log.info(
+                "kanban phantom sweep: task %s process lookup failed — keeping the "
+                "claim (missing evidence is never proof of an absent worker)", tid,
+            )
+            continue
+        if matches:
+            _kb._log.warning(
+                "kanban phantom sweep: task %s (claim %r) records no worker but live "
+                "worker pid(s) %s match the claim — keeping it", tid, lock, sorted(matches),
+            )
+            continue
+
+        error = (
+            f"phantom claim {lock}: no worker process and no heartbeat "
+            f"in {int(age)}s of the claim"
+        )
+        with _kb.write_txn(conn):
+            # Re-check under the write lock: the probes ran outside it, and a worker
+            # that adopted its pid (or any other reclaim) in the meantime is not phantom.
+            if owner_reclaim_blocked(conn, tid):
+                continue
+            retry_status = _kb._retry_status_for_run(conn, tid)
+            cur = conn.execute(
+                "UPDATE tasks SET status = ?, claim_lock = NULL, "
+                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
+                "last_heartbeat_at = NULL "
+                "WHERE id = ? AND status = 'running' AND worker_pid IS NULL "
+                "  AND last_heartbeat_at IS NULL AND claim_lock IS ?",
+                (retry_status, tid, lock),
+            )
+            if cur.rowcount != 1:
+                continue
+            payload = {
+                "reason": "phantom_claim",
+                "claim_lock": lock,
+                "claim_expires": _kb._to_epoch(row["claim_expires"]),
+                "elapsed_seconds": int(age),
+                "heartbeat_window_seconds": window,
+                "recorded_pids": [pid for pid, _fp in recorded],
+                "retry_status": retry_status,
+            }
+            run_id = _kb._end_run(
+                conn, tid,
+                outcome="spawn_failed", status="spawn_failed",
+                error=error, metadata=payload,
+            )
+            _kb._append_event(conn, tid, "phantom_claim", payload, run_id=run_id)
+            released.append(tid)
+
+        _kb._log.warning(
+            "kanban: released phantom claim on task %s (lock %r): no worker process or "
+            "heartbeat %ss after the claim — back to %s instead of waiting for claim_expires",
+            tid, lock, int(age), retry_status,
+        )
+        # Outside the write_txn (it opens its own), as for crashes/timeouts: the phase
+        # is already restored and the run closed, so this only moves the counter and
+        # may trip the breaker.
+        if _record_task_failure(
+            conn, tid, error,
+            outcome="spawn_failed",
+            failure_limit=failure_limit,
+            release_claim=False,
+            end_run=False,
+            event_payload_extra={"claim_lock": lock, "reason": "phantom_claim"},
+        ):
+            detect_phantom_claims._last_auto_blocked.append(tid)  # type: ignore[attr-defined]
+
+    return released
 
 
 def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
@@ -2008,12 +2251,17 @@ def _run_reclaim_phase(
     result.reclaimed = _kb.release_stale_claims(conn, failure_limit=failure_limit)
     if reconcile_orphans:
         result.reconciled_orphans = reconcile_orphaned_running(conn)
+    # Before the stale/crash sweeps: a claim with no worker at all costs a host
+    # concurrency slot until claim_expires, and neither sweep sees it (no
+    # worker_pid, no expiry yet). See detect_phantom_claims.
+    result.phantom_claims = detect_phantom_claims(conn, failure_limit=failure_limit)
     result.stale = detect_stale_running(conn, stale_timeout_seconds=stale_timeout_seconds)
     result.crashed = detect_crashed_workers(conn, board=board)
     # Side-channel attributes (see detect_crashed_workers); rate-limited tasks
     # went back to ``ready`` and the respawn guard defers them until quota clears.
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
+    result.auto_blocked.extend(getattr(detect_phantom_claims, "_last_auto_blocked", []))
     result.timed_out = enforce_max_runtime(conn)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
 
